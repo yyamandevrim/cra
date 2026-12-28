@@ -21,6 +21,13 @@ public enum MusicNotes {
         soundPlaying && isMusicSite(url)
     }
 
+    /// Whether the note emitter spawns particles. Reduce Motion intentionally does not stop notes
+    /// (Arc 1.172.2 keeps floating them with Reduce Motion enabled).
+    public static func emits(attached: Bool, windowOccluded: Bool, appHidden: Bool,
+                             sidebarVisible: Bool, viewHidden: Bool) -> Bool {
+        attached && !windowOccluded && !appHidden && sidebarVisible && !viewHidden
+    }
+
     // MARK: The emitter
 
     public enum Shape: Sendable, CaseIterable {

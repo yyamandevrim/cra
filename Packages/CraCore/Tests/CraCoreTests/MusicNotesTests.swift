@@ -64,4 +64,19 @@ struct MusicNotesTests {
         #expect(field == CGRect(x: 29, y: 17, width: 111, height: 107))
         #expect(CGPoint(x: field.midX, y: field.midY) == CGPoint(x: tile.midX, y: tile.midY - 8))
     }
+
+    @Test func emitsOnlyWhileAttachedAndVisible() {
+        #expect(MusicNotes.emits(attached: true, windowOccluded: false, appHidden: false,
+                                 sidebarVisible: true, viewHidden: false))
+        #expect(!MusicNotes.emits(attached: false, windowOccluded: false, appHidden: false,
+                                  sidebarVisible: true, viewHidden: false))
+        #expect(!MusicNotes.emits(attached: true, windowOccluded: true, appHidden: false,
+                                  sidebarVisible: true, viewHidden: false))
+        #expect(!MusicNotes.emits(attached: true, windowOccluded: false, appHidden: true,
+                                  sidebarVisible: true, viewHidden: false))
+        #expect(!MusicNotes.emits(attached: true, windowOccluded: false, appHidden: false,
+                                  sidebarVisible: false, viewHidden: false))
+        #expect(!MusicNotes.emits(attached: true, windowOccluded: false, appHidden: false,
+                                  sidebarVisible: true, viewHidden: true))
+    }
 }
