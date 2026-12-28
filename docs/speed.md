@@ -324,7 +324,7 @@ Only a flat window avoids it: a gradient theme, or macOS's Reduce transparency.
 - **Out of sight, at rest**: the floating sidebar's pointer monitors, the toolbar's poll and an easel's live pictures
   stop while the window is covered, minimised or on another Space. The recorder pauses while the displays sleep, and
   sync looks every 5 minutes with nobody at the Mac.
-- **Endless animations** (the agent marks, the playing bars, the recording dot) run at 30 frames a second
+- **Endless animations** (the agent marks, the playing bars, the recording dot, the sidebar's boosted site-controls sparks) run at 30 frames a second
   (`AmbientMotion`), not a 120 Hz display's; the update card's stars rest after half a minute.
 - **What closed things kept**: a closed window's notification and model observers (`ObserverBag`, `observeChanges(for:)`),
   a closed tab's back and forward list and its file's encoder (`PageHistoryStore.closed`), a removed item's change

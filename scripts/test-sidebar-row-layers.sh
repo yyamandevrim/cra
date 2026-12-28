@@ -5,11 +5,10 @@ cd "$(dirname "$0")/.."
 TEST_DIR="$(mktemp -d "${TMPDIR:-/tmp}/cra-sidebar-row-layers.XXXXXX")"
 trap 'rm -rf "$TEST_DIR"' EXIT
 source scripts/harness-cracore.sh
-# Compile SidebarColors, SidebarSymbols, sidebarLabel, TabRowSoundButton, SidebarRowView and DropBadgeView directly from
+# Compile SidebarColors, SidebarSymbols, sidebarLabel, addBoostSparks, TabRowSoundButton, SidebarRowView and DropBadgeView directly from
 # SidebarRowViews.swift.
 {
-  sed -n '1,/^extension NSView {/ { /^extension NSView {/d; p; }' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
-  awk '/^extension NSView \{/ && !done { inblk=1 } inblk { print } inblk && /^\}/ { inblk=0; done=1 }' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
+  awk '/^extension NSView \{/ && ++n == 2 { exit } { print }' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
   sed -n '/^struct DropDecor: Equatable {/,/^\/\/ MARK: - Tab row/p' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
 } > "$TEST_DIR/SidebarRowViewSlice.swift"
 xcrun swiftc -swift-version 5 -parse-as-library ${CRA_TEST_SWIFTC_FLAGS:-} \

@@ -569,7 +569,8 @@ private func testRecordingDotIsArcsRedOverWhite() {
 
 @MainActor
 private func testBoostSparksUsesAmbientFrameRate() {
-    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+    ReduceMotion.force(false)
+    defer { ReduceMotion.force(nil) }
     let view = NSView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
     view.wantsLayer = true
     let layers = view.addBoostSparks(color: .labelColor)
@@ -582,6 +583,8 @@ private func testBoostSparksUsesAmbientFrameRate() {
         expect(anim?.preferredFrameRateRange == AmbientMotion.frameRate,
                "spark animation runs at AmbientMotion.frameRate (\(String(describing: anim?.preferredFrameRateRange)))")
     }
+    ReduceMotion.force(true)
+    expect(view.addBoostSparks(color: .labelColor).isEmpty, "under Reduce Motion addBoostSparks adds no spark layers")
 }
 
 @main
