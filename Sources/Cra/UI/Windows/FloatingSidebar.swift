@@ -181,7 +181,10 @@ final class FloatingSidebarController {
             }
         }
         activation.append(center.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in
-            MainActor.assumeIsolated { self?.refreshPointerTracking() }
+            MainActor.assumeIsolated {
+                self?.refreshPointerTracking()
+                self?.checkRestingPointer()
+            }
         })
         appActive = NSApp.isActive
         refreshPointerTracking()
@@ -197,7 +200,10 @@ final class FloatingSidebarController {
                     self?.sheetUp = up
                     if up { self?.sheetBegan = CACurrentMediaTime() }
                     self?.refreshSheetCover(animated: true)
-                    guard up else { return }
+                    guard up else {
+                        self?.checkRestingPointer()
+                        return
+                    }
                     // One of Cra's dialogs says at once where it was asked from; any other sheet is read once hung.
                     if let asked = SheetBeginning.askedFromSidebar {
                         self?.sheetCameUp(askedFromSidebar: asked)

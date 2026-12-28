@@ -1513,10 +1513,15 @@ enum FloatingSidebarTests {
     }
 
     @MainActor private static func coveredWindowStopsPolling() {
-        let window = ButtonWindow(contentRect: .zero, styleMask: .borderless, backing: .buffered, defer: false)
-        let shell = ShellView(frame: .zero)
+        let window = ButtonWindow(contentRect: NSRect(x: -10000, y: -10000, width: 800, height: 600),
+                                  styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let shell = ShellView(frame: NSRect(origin: .zero, size: window.frame.size))
+        window.contentView = shell
+        defer { window.close() }
         let sidebar = FloatingSidebarController(shell: shell, window: window, palette: { SpacePalette() }, makeBackground: { NSView() })
         sidebar.sidebarHidden = { true }
+        sidebar.keyWindow = { window }
         sidebar.install()
         let center = NotificationCenter.default
         center.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
@@ -1527,6 +1532,39 @@ enum FloatingSidebarTests {
         window.covered = false
         center.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
         expect(sidebar.isPolling, "uncovering the window restarts polling without a mouse move")
+
+        // Uncovering or closing a sheet with the pointer already resting at the edge checks at once instead of
+        // waiting for the 2 s backstop; repeated visible notifications keep the existing dwell deadline.
+        window.covered = true
+        center.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        expect(!sidebar.isPolling, "covering again stops polling before the resting-pointer test")
+        var clock: TimeInterval = 1000
+        let edge = CGPoint(x: 2, y: shell.bounds.midY)
+        window.orderBack(nil)
+        sidebar.now = { clock }
+        sidebar.pointerOverWindow = { _ in true }
+        sidebar.debugRestingPointer = window.convertPoint(toScreen: shell.convert(edge, to: nil))
+        window.covered = false
+        center.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        expect(sidebar.staged && sidebar.debugDwellEnd != nil, "uncovering checks a resting edge pointer immediately")
+        let deadline = sidebar.debugDwellEnd
+        clock = 1000.05
+        center.post(name: NSWindow.didChangeOcclusionStateNotification, object: window)
+        expect(sidebar.staged && sidebar.debugDwellEnd?.fire == deadline?.fire
+               && sidebar.debugDwellEnd?.tolerance == deadline?.tolerance,
+               "a duplicate visible notification preserves the dwell deadline")
+
+        center.post(name: NSWindow.willBeginSheetNotification, object: window)
+        sidebar.pointerSample(at: edge)
+        expect(!sidebar.staged && sidebar.debugDwellEnd == nil, "a sheet cancels the edge wait")
+        clock = 1001.0
+        center.post(name: NSWindow.didEndSheetNotification, object: window)
+        expect(sidebar.staged && sidebar.debugDwellEnd != nil, "closing a sheet checks a resting edge pointer immediately")
+
+        sidebar.pointerOverWindow = nil
+        sidebar.debugRestingPointer = nil
+        sidebar.now = { ProcessInfo.processInfo.systemUptime }
+        center.post(name: NSApplication.didResignActiveNotification, object: NSApp)
     }
 
     private final class ButtonWindow: NSWindow {
