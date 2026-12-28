@@ -420,7 +420,7 @@ extension NSView {
             grow.values = curves.map { $0[i] }
             grow.keyTimes = times.map { NSNumber(value: $0 / BoostSparks.period) }
             grow.duration = BoostSparks.period
-            grow.repeatCount = .infinity
+            grow.repeatAsAmbient()
             grow.beginTime = now
             grow.isRemovedOnCompletion = false
             star.add(grow, forKey: "sparks")

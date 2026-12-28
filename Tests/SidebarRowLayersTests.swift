@@ -567,12 +567,30 @@ private func testRecordingDotIsArcsRedOverWhite() {
     ReduceMotion.force(nil)
 }
 
+@MainActor
+private func testBoostSparksUsesAmbientFrameRate() {
+    guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+    let view = NSView(frame: NSRect(x: 0, y: 0, width: 24, height: 24))
+    view.wantsLayer = true
+    let layers = view.addBoostSparks(color: .labelColor)
+    expect(layers.count == BoostSparks.sparks.count, "addBoostSparks creates one layer per spark (\(layers.count))")
+    for star in layers {
+        let anim = star.animation(forKey: "sparks") as? CAKeyframeAnimation
+        expect(anim != nil, "spark layer carries its keyframe animation")
+        expect(anim?.repeatCount == .infinity, "spark animation repeats indefinitely")
+        expect(anim?.duration == BoostSparks.period, "spark animation preserves BoostSparks.period")
+        expect(anim?.preferredFrameRateRange == AmbientMotion.frameRate,
+               "spark animation runs at AmbientMotion.frameRate (\(String(describing: anim?.preferredFrameRateRange)))")
+    }
+}
+
 @main
 struct SidebarRowLayersTests {
     @MainActor
     static func main() {
         _ = NSApplication.shared
         testRecordingDotIsArcsRedOverWhite()
+        testBoostSparksUsesAmbientFrameRate()
         testSplitPreviewUsesRowFill()
         testRestingDragLightsAndBlinksTheRow()
         testARowsIconsLeaveADraggedFileToTheList()

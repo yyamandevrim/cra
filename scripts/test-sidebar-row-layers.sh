@@ -9,6 +9,7 @@ source scripts/harness-cracore.sh
 # SidebarRowViews.swift.
 {
   sed -n '1,/^extension NSView {/ { /^extension NSView {/d; p; }' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
+  awk '/^extension NSView \{/ && !done { inblk=1 } inblk { print } inblk && /^\}/ { inblk=0; done=1 }' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
   sed -n '/^struct DropDecor: Equatable {/,/^\/\/ MARK: - Tab row/p' Sources/Cra/UI/Sidebar/List/SidebarRowViews.swift
 } > "$TEST_DIR/SidebarRowViewSlice.swift"
 xcrun swiftc -swift-version 5 -parse-as-library ${CRA_TEST_SWIFTC_FLAGS:-} \
