@@ -288,7 +288,7 @@ system's. `window-drawn-shadow.scenario` and its screen twin pin it.
 With the sidebar hidden and Cra in front, the floating sidebar sampled the pointer 30 times a second, most of an idle
 front window's wake-ups in the browser process, and a window-server query each. Now mouse events bring the moves in
 front as they already did behind (a local monitor, with Cra's own drags, and a global one). Activation and window moves
-check a still pointer directly. The timer catches missed events at 2 Hz while hidden, 4 Hz when out or missing a
+check a still pointer directly. The timer catches missed events at 0.5 Hz while hidden, 4 Hz when out or missing a
 monitor, and 30 Hz only while the pointer waits at the edge (`inFrontEventsBringTheMoves`; #1229's wait still ends
 on its own timer).
 

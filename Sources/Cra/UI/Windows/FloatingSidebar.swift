@@ -309,7 +309,7 @@ final class FloatingSidebarController {
     }
 
     static let edgePoll: TimeInterval = 1.0 / 30
-    static let backstopPoll: TimeInterval = 0.5
+    static let backstopPoll: TimeInterval = 2.0
 
     /// A window can come forward or move under the pointer without a mouse event.
     private func checkRestingPointer() {

@@ -234,6 +234,7 @@ enum FloatingSidebarTests {
         sidebar.sidebarVisibilityChanged()
         expect(!sidebar.isPolling && sidebar.debugDwellEnd == nil && !sidebar.staged, "anchoring cancels the edge wait")
         inFrontEventsBringTheMoves(window: window, sidebar: sidebar, hide: { hidden = $0 })
+        hiddenBackstopPollsEveryTwoSecondsWhileShownKeepsQuarterSecond(sidebar: sidebar, hide: { hidden = $0 })
         NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
         window.close()
         print("Floating sidebar: \(checks) checks passed")
@@ -668,6 +669,24 @@ enum FloatingSidebarTests {
         sidebar.sidebarVisibilityChanged()
         expect(!sidebar.isPolling && !sidebar.isMonitoringPointer, "an anchored sidebar watches nothing")
         sidebar.pointerOverWindow = nil
+    }
+
+    @MainActor
+    private static func hiddenBackstopPollsEveryTwoSecondsWhileShownKeepsQuarterSecond(sidebar: FloatingSidebarController, hide: (Bool) -> Void) {
+        expect(FloatingSidebarController.backstopPoll == 2.0, "hidden backstop beat is 2.0 s (\(FloatingSidebarController.backstopPoll))")
+        hide(true)
+        sidebar.sidebarVisibilityChanged()
+        expect(sidebar.isMonitoringPointer && sidebar.pollInterval == 2.0,
+               "hidden idle sidebar polls every 2.0 s (\(String(describing: sidebar.pollInterval)))")
+        sidebar.showInPlace()
+        expect(sidebar.isShown && sidebar.pollInterval == 0.25,
+               "shown floating sidebar keeps the 0.25 s beat (\(String(describing: sidebar.pollInterval)))")
+        sidebar.hide(animated: false)
+        expect(!sidebar.isShown && sidebar.pollInterval == 2.0,
+               "hiding the floating sidebar restores the 2.0 s backstop (\(String(describing: sidebar.pollInterval)))")
+        hide(false)
+        sidebar.sidebarVisibilityChanged()
+        expect(!sidebar.isPolling && !sidebar.isMonitoringPointer, "anchoring again stops polling and monitoring")
     }
 
     // promise: #1229
