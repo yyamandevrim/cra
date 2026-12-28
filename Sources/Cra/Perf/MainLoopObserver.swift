@@ -154,6 +154,8 @@ final class MainLoopObserver: @unchecked Sendable {
     private func armIfNeededLocked(gen: UInt) {
         guard gen != 0 else { return }
         if !armTimerLocked(gen: gen) {
+            let err = errno
+            CraLog.note("perf: watchdog timer arm failed (\(err))")
             withLock { s in
                 if s.timerGen == gen { s.timerArmed = false }
             }
@@ -164,6 +166,7 @@ final class MainLoopObserver: @unchecked Sendable {
         guard observers.isEmpty else { return }
         let now = Perf.now()
         var gen: UInt = 0
+        var startWatchdog = false
         os_unfair_lock_lock(kqLock)
         let canStart = withLock { !$0.stopped && !$0.started }
         guard canStart else {
@@ -171,28 +174,33 @@ final class MainLoopObserver: @unchecked Sendable {
             return
         }
         let fd = kqueue()
-        guard fd >= 0 else {
-            os_unfair_lock_unlock(kqLock)
-            return
-        }
-        var stopEv = kevent(ident: Self.stopIdent, filter: Int16(EVFILT_USER), flags: UInt16(EV_ADD | EV_CLEAR),
-                            fflags: 0, data: 0, udata: nil)
-        guard registerKevent(&stopEv, fd: fd) else {
-            close(fd)
-            os_unfair_lock_unlock(kqLock)
-            return
-        }
-        kq = fd
-        // From here (main.swift, before the run loop starts) the main thread is busy launching.
-        withLock { s in
-            s.started = true
-            s.passStart = now
-            if !s.paused {
-                gen = Self.nextGen(&s)
-                s.timerArmed = true
+        if fd < 0 {
+            let err = errno
+            CraLog.note("perf: watchdog disabled (\(err))")
+        } else {
+            var stopEv = kevent(ident: Self.stopIdent, filter: Int16(EVFILT_USER), flags: UInt16(EV_ADD | EV_CLEAR),
+                                fflags: 0, data: 0, udata: nil)
+            if registerKevent(&stopEv, fd: fd) {
+                kq = fd
+                startWatchdog = true
+            } else {
+                let err = errno
+                close(fd)
+                CraLog.note("perf: watchdog disabled (\(err))")
             }
         }
-        armIfNeededLocked(gen: gen)
+        // From here (main.swift, before the run loop starts) the main thread is busy launching.
+        withLock { s in
+            s.passStart = now
+            if startWatchdog {
+                s.started = true
+                if !s.paused {
+                    gen = Self.nextGen(&s)
+                    s.timerArmed = true
+                }
+            }
+        }
+        if startWatchdog { armIfNeededLocked(gen: gen) }
         os_unfair_lock_unlock(kqLock)
 
         // A pass starts before anyone else's observer runs and ends after everyone's: Core
@@ -208,6 +216,7 @@ final class MainLoopObserver: @unchecked Sendable {
             observers.append(o)
             CFRunLoopAddObserver(CFRunLoopGetMain(), o, .commonModes)
         }
+        guard startWatchdog else { return }
         let thread = Thread { [weak self] in self?.watch() }
         thread.name = "PerfWatchdog"
         thread.qualityOfService = .utility
@@ -216,7 +225,6 @@ final class MainLoopObserver: @unchecked Sendable {
 
     /// Disarms and parks the 2 Hz watchdog while Cra is hidden in the background so it causes zero wakeups.
     func setPaused(_ paused: Bool) {
-        let keep = !paused && keepWatching()
         os_unfair_lock_lock(kqLock)
         var wasArmed = false
         var gen: UInt = 0
@@ -231,7 +239,8 @@ final class MainLoopObserver: @unchecked Sendable {
             wasArmed = state.pointee.timerArmed
             state.pointee.timerArmed = false
             _ = Self.nextGen(&state.pointee)
-        } else if state.pointee.started && !state.pointee.timerArmed && (state.pointee.passStart != 0 || keep) {
+        } else if state.pointee.started && !state.pointee.timerArmed {
+            // Arm one look so `keepWatching()` runs on the watchdog thread without racing the main thread.
             gen = Self.nextGen(&state.pointee)
             state.pointee.timerArmed = true
         }
@@ -356,7 +365,9 @@ final class MainLoopObserver: @unchecked Sendable {
                 kevent(fd, nil, 0, buf.baseAddress, Int32(buf.count), nil)
             }
             if n < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR { continue }
+                CraLog.note("perf: watchdog kevent wait failed (\(err))")
                 return
             }
             var shouldStop = false
@@ -387,10 +398,8 @@ final class MainLoopObserver: @unchecked Sendable {
                 continue
             }
             state.pointee.timerArmed = false
-            let isPaused = state.pointee.paused
             os_unfair_lock_unlock(lock)
             os_unfair_lock_unlock(kqLock)
-            if isPaused { continue }
 
             let start = cpuClock()
             let (passStart, stopped, reported, slow, launch) = withLock {
