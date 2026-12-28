@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import os
 
@@ -34,17 +35,25 @@ final class MainLoopObserver: @unchecked Sendable {
         /// -[NSApplication run] before the loop's first pass, where no observer sees it.
         var launching = true
         var watchdogNs: UInt64 = 0
-        var watchdogParked = false
+        var paused = false
+        var started = false
+        var timerArmed = false
+        var timerGen: UInt = 0
         var stopped = false
     }
+
+    private static let stopIdent: UInt = 1
+    private static let timerIdent: UInt = 2
+    private static let watchIntervalMs = 500
 
     /// `state` is guarded by `lock`. Both are allocated, so the lock never moves, and the callback
     /// takes it directly: in a debug build a generic `withLock` returning a tuple costs more than
     /// the work under it.
+    /// Strict lock order: whenever both locks are needed, always acquire `kqLock` before `lock`.
     private let lock = os_unfair_lock_t.allocate(capacity: 1)
+    private let kqLock = os_unfair_lock_t.allocate(capacity: 1)
     private let state = UnsafeMutablePointer<Shared>.allocate(capacity: 1)
-    private let wakeCondition = NSCondition()
-    private var paused = false
+    private var kq: Int32 = -1
     private var observers: [CFRunLoopObserver] = []
     /// Main thread only: callbacks until the next timed one.
     private var untilTimed = MainLoopObserver.timedEvery
@@ -79,12 +88,19 @@ final class MainLoopObserver: @unchecked Sendable {
         self.onWatch = onWatch
         self.keepWatching = keepWatching
         lock.initialize(to: os_unfair_lock())
+        kqLock.initialize(to: os_unfair_lock())
         state.initialize(to: Shared())
     }
 
     deinit {
+        if kq >= 0 {
+            close(kq)
+            kq = -1
+        }
         state.deinitialize(count: 1)
         state.deallocate()
+        kqLock.deinitialize(count: 1)
+        kqLock.deallocate()
         lock.deinitialize(count: 1)
         lock.deallocate()
     }
@@ -95,8 +111,90 @@ final class MainLoopObserver: @unchecked Sendable {
         return body(&state.pointee)
     }
 
+    private static func nextGen(_ s: inout Shared) -> UInt {
+        s.timerGen &+= 1
+        if s.timerGen == 0 { s.timerGen = 1 }
+        return s.timerGen
+    }
+
+    private func registerKevent(_ ev: inout kevent, fd: Int32, allowENOENT: Bool = false) -> Bool {
+        while true {
+            let rc = kevent(fd, &ev, 1, nil, 0, nil)
+            if rc >= 0 { return true }
+            if errno == EINTR { continue }
+            return allowENOENT && errno == ENOENT
+        }
+    }
+
+    /// Requires `kqLock` held and `lock` not held.
+    private func armTimerLocked(gen: UInt) -> Bool {
+        guard kq >= 0 else { return false }
+        var ev = kevent(ident: Self.timerIdent, filter: Int16(EVFILT_TIMER), flags: UInt16(EV_ADD | EV_ONESHOT),
+                        fflags: 0, data: Self.watchIntervalMs, udata: UnsafeMutableRawPointer(bitPattern: gen))
+        return registerKevent(&ev, fd: kq)
+    }
+
+    /// Requires `kqLock` held and `lock` not held.
+    private func disarmTimerLocked() {
+        guard kq >= 0 else { return }
+        var ev = kevent(ident: Self.timerIdent, filter: Int16(EVFILT_TIMER), flags: UInt16(EV_DELETE),
+                        fflags: 0, data: 0, udata: nil)
+        _ = registerKevent(&ev, fd: kq, allowENOENT: true)
+    }
+
+    /// Requires `kqLock` held and `lock` not held.
+    private func triggerStopLocked() {
+        guard kq >= 0 else { return }
+        var ev = kevent(ident: Self.stopIdent, filter: Int16(EVFILT_USER), flags: 0,
+                        fflags: UInt32(NOTE_TRIGGER), data: 0, udata: nil)
+        _ = registerKevent(&ev, fd: kq)
+    }
+
+    /// Requires `kqLock` held and `lock` not held.
+    private func armIfNeededLocked(gen: UInt) {
+        guard gen != 0 else { return }
+        if !armTimerLocked(gen: gen) {
+            withLock { s in
+                if s.timerGen == gen { s.timerArmed = false }
+            }
+        }
+    }
+
     func start() {
         guard observers.isEmpty else { return }
+        let now = Perf.now()
+        var gen: UInt = 0
+        os_unfair_lock_lock(kqLock)
+        let canStart = withLock { !$0.stopped && !$0.started }
+        guard canStart else {
+            os_unfair_lock_unlock(kqLock)
+            return
+        }
+        let fd = kqueue()
+        guard fd >= 0 else {
+            os_unfair_lock_unlock(kqLock)
+            return
+        }
+        var stopEv = kevent(ident: Self.stopIdent, filter: Int16(EVFILT_USER), flags: UInt16(EV_ADD | EV_CLEAR),
+                            fflags: 0, data: 0, udata: nil)
+        guard registerKevent(&stopEv, fd: fd) else {
+            close(fd)
+            os_unfair_lock_unlock(kqLock)
+            return
+        }
+        kq = fd
+        // From here (main.swift, before the run loop starts) the main thread is busy launching.
+        withLock { s in
+            s.started = true
+            s.passStart = now
+            if !s.paused {
+                gen = Self.nextGen(&s)
+                s.timerArmed = true
+            }
+        }
+        armIfNeededLocked(gen: gen)
+        os_unfair_lock_unlock(kqLock)
+
         // A pass starts before anyone else's observer runs and ends after everyone's: Core
         // Animation commits (layout, drawing) in a before-waiting and exit observer, and that is
         // main-thread time too. Entry and before-timers are no boundary: a loop entered or turned
@@ -110,36 +208,56 @@ final class MainLoopObserver: @unchecked Sendable {
             observers.append(o)
             CFRunLoopAddObserver(CFRunLoopGetMain(), o, .commonModes)
         }
-        // From here (main.swift, before the run loop starts) the main thread is busy launching.
-        let now = Perf.now()
-        withLock { $0.passStart = now }
         let thread = Thread { [weak self] in self?.watch() }
         thread.name = "PerfWatchdog"
         thread.qualityOfService = .utility
         thread.start()
     }
 
-    /// Parks the 2 Hz watchdog while Cra is hidden in the background so it causes zero wakeups.
+    /// Disarms and parks the 2 Hz watchdog while Cra is hidden in the background so it causes zero wakeups.
     func setPaused(_ paused: Bool) {
-        wakeCondition.lock()
-        let changed = self.paused != paused
-        self.paused = paused
-        if !paused && changed {
-            withLock { $0.watchdogParked = false }
-            wakeCondition.broadcast()
+        let keep = !paused && keepWatching()
+        os_unfair_lock_lock(kqLock)
+        var wasArmed = false
+        var gen: UInt = 0
+        os_unfair_lock_lock(lock)
+        if state.pointee.stopped || state.pointee.paused == paused {
+            os_unfair_lock_unlock(lock)
+            os_unfair_lock_unlock(kqLock)
+            return
         }
-        wakeCondition.unlock()
+        state.pointee.paused = paused
+        if paused {
+            wasArmed = state.pointee.timerArmed
+            state.pointee.timerArmed = false
+            _ = Self.nextGen(&state.pointee)
+        } else if state.pointee.started && !state.pointee.timerArmed && (state.pointee.passStart != 0 || keep) {
+            gen = Self.nextGen(&state.pointee)
+            state.pointee.timerArmed = true
+        }
+        os_unfair_lock_unlock(lock)
+        if wasArmed {
+            disarmTimerLocked()
+        } else {
+            armIfNeededLocked(gen: gen)
+        }
+        os_unfair_lock_unlock(kqLock)
     }
 
-    /// The observer goes and the watchdog ends immediately.
+    /// The observer goes and the watchdog ends immediately. `watch()` closes `kq` on exit.
     func stop() {
         for o in observers { CFRunLoopObserverInvalidate(o); CFRunLoopRemoveObserver(CFRunLoopGetMain(), o, .commonModes) }
         observers = []
-        withLock { $0.stopped = true; $0.passStart = 0; $0.watchdogParked = false }
-        wakeCondition.lock()
-        paused = false
-        wakeCondition.broadcast()
-        wakeCondition.unlock()
+        os_unfair_lock_lock(kqLock)
+        withLock { s in
+            s.stopped = true
+            s.passStart = 0
+            s.paused = false
+            s.timerArmed = false
+            _ = Self.nextGen(&s)
+        }
+        triggerStopLocked()
+        os_unfair_lock_unlock(kqLock)
     }
 
     /// What was measured since the last call.
@@ -163,7 +281,7 @@ final class MainLoopObserver: @unchecked Sendable {
         if timed { untilTimed = Self.timedEvery }
         let now = Perf.now()
         let raw = activity.rawValue
-        var pass = 0.0, stalled = false, shouldWake = false
+        var pass = 0.0, stalled = false, needArm = false
         os_unfair_lock_lock(lock)
         let s = state
         s.pointee.callbacks += 1
@@ -183,15 +301,21 @@ final class MainLoopObserver: @unchecked Sendable {
             s.pointee.passStart = asleep ? 0 : now
             if asleep { s.pointee.launching = false }
         }
-        if s.pointee.passStart != 0 && s.pointee.watchdogParked {
-            s.pointee.watchdogParked = false
-            shouldWake = true
+        // Never disarm on beforeWaiting: one armed look lets a sleeping pass finish cleanly,
+        // and keeps a spinning run loop watched at 2 Hz without double-waking per isolated wake.
+        if s.pointee.passStart != 0 && !s.pointee.timerArmed && !s.pointee.paused && !s.pointee.stopped && s.pointee.started {
+            needArm = true
         }
         os_unfair_lock_unlock(lock)
-        if shouldWake {
-            wakeCondition.lock()
-            wakeCondition.signal()
-            wakeCondition.unlock()
+        if needArm {
+            os_unfair_lock_lock(kqLock)
+            let gen: UInt = withLock { s in
+                guard s.started && !s.stopped && !s.paused && !s.timerArmed && s.passStart != 0 else { return 0 }
+                s.timerArmed = true
+                return Self.nextGen(&s)
+            }
+            armIfNeededLocked(gen: gen)
+            os_unfair_lock_unlock(kqLock)
         }
         // Timed and multiplied out: the bookkeeping every callback does, a clock read and a lock.
         if timed {
@@ -212,35 +336,62 @@ final class MainLoopObserver: @unchecked Sendable {
     }
 
     private func watch() {
-        while true {
-            wakeCondition.lock()
-            while !withLock({ $0.stopped }) {
-                if paused {
-                    wakeCondition.wait()
-                    continue
-                }
-                // Park without a polling timeout while the main run loop is asleep and no sample is pending.
-                let parked = !keepWatching() && withLock { s in
-                    if s.passStart == 0 {
-                        s.watchdogParked = true
-                        return true
-                    }
-                    return false
-                }
-                if !parked { break }
-                while !paused && !withLock({ $0.stopped || !$0.watchdogParked }) {
-                    wakeCondition.wait()
-                }
-                if !paused { break }
+        defer {
+            os_unfair_lock_lock(kqLock)
+            if kq >= 0 {
+                close(kq)
+                kq = -1
             }
-            if withLock({ $0.stopped }) {
-                wakeCondition.unlock()
+            os_unfair_lock_unlock(kqLock)
+        }
+        os_unfair_lock_lock(kqLock)
+        let fd = kq
+        os_unfair_lock_unlock(kqLock)
+        guard fd >= 0 else { return }
+
+        var events = [kevent(), kevent()]
+        while true {
+            if withLock({ $0.stopped }) { return }
+            let n = events.withUnsafeMutableBufferPointer { buf in
+                kevent(fd, nil, 0, buf.baseAddress, Int32(buf.count), nil)
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
                 return
             }
-            _ = wakeCondition.wait(until: Date(timeIntervalSinceNow: 0.5))
-            let skip = paused
-            wakeCondition.unlock()
-            if skip { continue }
+            var shouldStop = false
+            var firedGen: UInt = 0
+            for i in 0..<Int(n) {
+                let ev = events[i]
+                if ev.filter == Int16(EVFILT_USER) {
+                    shouldStop = true
+                    break
+                }
+                if ev.filter == Int16(EVFILT_TIMER) {
+                    firedGen = UInt(bitPattern: ev.udata)
+                }
+            }
+            if shouldStop { return }
+            guard firedGen != 0 else { continue }
+
+            os_unfair_lock_lock(kqLock)
+            os_unfair_lock_lock(lock)
+            if state.pointee.stopped {
+                os_unfair_lock_unlock(lock)
+                os_unfair_lock_unlock(kqLock)
+                return
+            }
+            guard state.pointee.timerGen == firedGen else {
+                os_unfair_lock_unlock(lock)
+                os_unfair_lock_unlock(kqLock)
+                continue
+            }
+            state.pointee.timerArmed = false
+            let isPaused = state.pointee.paused
+            os_unfair_lock_unlock(lock)
+            os_unfair_lock_unlock(kqLock)
+            if isPaused { continue }
+
             let start = cpuClock()
             let (passStart, stopped, reported, slow, launch) = withLock {
                 ($0.passStart, $0.stopped, $0.reportedPass, $0.reportedSlow, $0.launching)
@@ -260,6 +411,23 @@ final class MainLoopObserver: @unchecked Sendable {
             onWatch()
             let cost = PerfClock.elapsed(from: start, to: cpuClock())
             withLock { $0.watchdogNs += cost + 2_000 }   // + the wakeup itself, about 2 µs
+
+            let keep = keepWatching()
+            os_unfair_lock_lock(kqLock)
+            var gen: UInt = 0
+            os_unfair_lock_lock(lock)
+            if state.pointee.stopped {
+                os_unfair_lock_unlock(lock)
+                os_unfair_lock_unlock(kqLock)
+                return
+            }
+            if !state.pointee.paused && !state.pointee.timerArmed && (state.pointee.passStart != 0 || keep) {
+                gen = Self.nextGen(&state.pointee)
+                state.pointee.timerArmed = true
+            }
+            os_unfair_lock_unlock(lock)
+            armIfNeededLocked(gen: gen)
+            os_unfair_lock_unlock(kqLock)
         }
     }
 

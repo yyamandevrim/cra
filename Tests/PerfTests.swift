@@ -30,6 +30,7 @@ enum PerfTests {
         ("unchangedBlackBoxSkipsWritesUntilStateChanges", { unchangedBlackBoxSkipsWritesUntilStateChanges() }),
         ("rotateKeepsCurrentSessionHangFiles", { rotateKeepsCurrentSessionHangFiles() }),
         ("idleWatchdogParksWhenRunLoopSleeps", { idleWatchdogParksWhenRunLoopSleeps() }),
+        ("oneShotWatchdogCoalescesWakesAndDisarmsOnPause", { oneShotWatchdogCoalescesWakesAndDisarmsOnPause() }),
     ]
 
     /// No arguments: every test, one after another. `--list`: their names. A name: that test only.
@@ -608,6 +609,56 @@ enum PerfTests {
         DispatchQueue.main.async {}
         expect(waitUntil { looks > beforeKept }, "keepWatching keeps watchdog awake when slow sample is finishing (\(looks - beforeKept))")
         keepWatching = false
+        observer.stop()
+    }
+
+    @MainActor static func oneShotWatchdogCoalescesWakesAndDisarmsOnPause() {
+        var preStoppedLooks = 0
+        let preStopped = MainLoopObserver(
+            stallMs: 60_000, slowMs: 60_000, hangMs: 60_000,
+            onStall: { _, _, _ in }, onSlow: { _, _, _ in }, onHang: { _, _, _ in },
+            onWatch: { preStoppedLooks += 1 }
+        )
+        preStopped.stop()
+        preStopped.stop()
+        preStopped.start()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.7))
+        expect(preStoppedLooks == 0, "stop before start and double stop stay inert (\(preStoppedLooks))")
+
+        var looks = 0
+        let observer = MainLoopObserver(
+            stallMs: 60_000, slowMs: 60_000, hangMs: 60_000,
+            onStall: { _, _, _ in }, onSlow: { _, _, _ in }, onHang: { _, _, _ in },
+            onWatch: { looks += 1 }
+        )
+        observer.start()
+        // Let the initial launch-pass timer fire and park with zero timers armed.
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+
+        let beforeSingle = looks
+        DispatchQueue.main.async {}
+        RunLoop.main.run(until: Date().addingTimeInterval(1.3))
+        expect(looks - beforeSingle == 1, "one isolated wake triggers exactly one look (\(looks - beforeSingle))")
+
+        let beforeBurst = looks
+        for _ in 0..<4 {
+            DispatchQueue.main.async {}
+            RunLoop.main.run(until: Date().addingTimeInterval(0.04))
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(1.0))
+        expect(looks - beforeBurst == 1, "wakes within one 500 ms window coalesce into one look (\(looks - beforeBurst))")
+
+        let beforePause = looks
+        DispatchQueue.main.async {}
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        observer.setPaused(true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.75))
+        expect(looks - beforePause == 0, "pausing disarms an armed timer without waking (\(looks - beforePause))")
+
+        observer.setPaused(false)
+        DispatchQueue.main.async {}
+        expect(waitUntil { looks > beforePause }, "resuming after pause watches again (\(looks - beforePause))")
+        observer.stop()
         observer.stop()
     }
 
